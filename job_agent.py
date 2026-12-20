@@ -31,13 +31,18 @@ JUSTICE_SEARCHES = ["Prison officer"] # Ministry of Justice / HMPPS careers site
 # Per-source salary floor. Prison officer adverts only show bands like "£30,001 to £40,000",
 # so the global MIN_SALARY would hide every one of them.
 MIN_SALARY_BY_SOURCE = {"justice": 0}
+# Per-scope salary floor. Healthcare support roles (e.g. healthcare assistants) can be
+# sponsored at a lower salary than other jobs, so Healthcare uses a lower floor.
+# All other scopes use MIN_SALARY. Source overrides above take priority.
+MIN_SALARY_BY_SCOPE = {"Healthcare": 25_000}
 
 # Job scopes -> search keywords. Edit freely; fewer keywords = faster, fewer API calls.
 SCOPES = {
     "Tech": ["IT support", "service desk", "systems administrator", "devops engineer",
              "infrastructure engineer", "software engineer", "application analyst",
              "cyber security", "data engineer"],
-    "Healthcare": ["nurse", "radiographer", "pharmacist", "physiotherapist",
+    "Healthcare": ["healthcare assistant", "healthcare support worker", "nursing assistant",
+                   "nurse", "radiographer", "pharmacist", "physiotherapist",
                    "occupational therapist", "biomedical scientist", "paramedic",
                    "midwife", "operating department practitioner"],
     "Engineering": ["civil engineer", "mechanical engineer", "electrical engineer",
@@ -116,6 +121,21 @@ def max_salary(text: str) -> float:
     return max(nums) if nums else 0.0
 
 
+def floor_for(source, scope):
+    """Minimum salary for a source/scope combination."""
+    if source in MIN_SALARY_BY_SOURCE:
+        return MIN_SALARY_BY_SOURCE[source]
+    return MIN_SALARY_BY_SCOPE.get(scope, MIN_SALARY)
+
+
+def seen_table(scope):
+    """Scopes with their own salary floor keep their own 'seen' list, so jobs rejected earlier
+    under a higher floor are re-checked rather than ignored forever."""
+    if scope in MIN_SALARY_BY_SCOPE:
+        return "seen_" + re.sub(r"\W+", "_", scope.lower()).strip("_")
+    return "seen_v2"
+
+
 def http_get(url, **kw):
     r = requests.get(url, headers=HEADERS, timeout=30, **kw)
     r.raise_for_status()
@@ -130,7 +150,7 @@ def fetch_advert_text(url):
 # Each yields dicts: title, employer, salary_text, salary_max, url, closing(date|None),
 # fetch_text (callable returning the advert's full text)
 
-def src_nhs(kw):
+def src_nhs(kw, floor=0):
     r = http_get("https://www.jobs.nhs.uk/api/v1/search_xml",
                  params={"keyword": kw, "keywordFields": "title", "limit": 100,
                          "sort": "publicationDateDesc"})
@@ -143,12 +163,12 @@ def src_nhs(kw):
                "fetch_text": lambda u=url: fetch_advert_text(u)}
 
 
-def src_reed(kw):
+def src_reed(kw, floor=0):
     if not REED_KEY:
         raise RuntimeError("REED_API_KEY not set")
     auth = (REED_KEY, "")
     r = http_get("https://www.reed.co.uk/api/1.0/search", auth=auth,
-                 params={"keywords": f"{kw} visa sponsorship", "minimumSalary": MIN_SALARY,
+                 params={"keywords": f"{kw} visa sponsorship", "minimumSalary": floor,
                          "resultsToTake": 100})
     for j in r.json().get("results", []):
         top = j.get("maximumSalary") or j.get("minimumSalary") or 0
@@ -162,13 +182,13 @@ def src_reed(kw):
                    .json().get("jobDescription", ""))}
 
 
-def src_adzuna(kw):
+def src_adzuna(kw, floor=0):
     if not (ADZ_ID and ADZ_KEY):
         raise RuntimeError("ADZUNA keys not set")
     r = http_get("https://api.adzuna.com/v1/api/jobs/gb/search/1",
                  params={"app_id": ADZ_ID, "app_key": ADZ_KEY, "results_per_page": 50,
                          "what": kw, "what_phrase": "visa sponsorship",
-                         "salary_min": MIN_SALARY, "max_days_old": 30, "sort_by": "date",
+                         "salary_min": floor, "max_days_old": 30, "sort_by": "date",
                          "content-type": "application/json"})
     for j in r.json().get("results", []):
         predicted = str(j.get("salary_is_predicted", "0")) == "1"
@@ -185,7 +205,7 @@ def src_adzuna(kw):
                "salary_max": float(top), "url": url, "closing": None, "fetch_text": get_text}
 
 
-def src_justice(term):
+def src_justice(term, floor=0):
     """Ministry of Justice / HMPPS careers site (Avature). Paged 6 jobs at a time."""
     base = "https://jobs.justice.gov.uk/careers/SearchJobs/" + quote(term)
     offset, total, seen = 0, None, set()
@@ -253,14 +273,15 @@ def notify(job, verdict, source, scope):
 # ---------------- MAIN ----------------
 def main():
     db = sqlite3.connect(DB_PATH)
-    db.execute("CREATE TABLE IF NOT EXISTS seen_v2 (url TEXT PRIMARY KEY)")
+    for t in {seen_table(sc) for sc in list(SCOPES) + ["Prison & Justice"]}:
+        db.execute(f"CREATE TABLE IF NOT EXISTS {t} (url TEXT PRIMARY KEY)")
     seen_now = set()
     all_sources = SOURCES + STANDALONE_SOURCES
     stats = {s: {"checked": 0, "alerts": 0, "errors": 0} for s in all_sources}
     disabled = set()
 
-    def mark(url):
-        db.execute("INSERT OR IGNORE INTO seen_v2 VALUES (?)", (url,))
+    def mark(url, scope):
+        db.execute(f"INSERT OR IGNORE INTO {seen_table(scope)} VALUES (?)", (url,))
         db.commit()
 
     def process(job, source, scope):
@@ -268,12 +289,12 @@ def main():
         if not url or url in seen_now:
             return
         seen_now.add(url)
-        if db.execute("SELECT 1 FROM seen_v2 WHERE url=?", (url,)).fetchone():
+        if db.execute(f"SELECT 1 FROM {seen_table(scope)} WHERE url=?", (url,)).fetchone():
             return
         stats[source]["checked"] += 1
         too_soon = job["closing"] and (job["closing"] - date.today()).days < MIN_DAYS_LEFT
-        if job["salary_max"] < MIN_SALARY_BY_SOURCE.get(source, MIN_SALARY) or too_soon:
-            mark(url)
+        if job["salary_max"] < floor_for(source, scope) or too_soon:
+            mark(url, scope)
             return
         time.sleep(DELAY)
         try:
@@ -285,13 +306,13 @@ def main():
         if verdict == "yes" or (verdict == "maybe" and ALERT_MAYBE):
             notify(job, verdict, source, scope)
             stats[source]["alerts"] += 1
-        mark(url)
+        mark(url, scope)
 
     def run(source, term, scope):
         if source in disabled:
             return
         try:
-            jobs = list(SOURCE_FUNCS[source](term))
+            jobs = list(SOURCE_FUNCS[source](term, floor_for(source, scope)))
         except RuntimeError as e:        # missing API key: skip this source entirely
             print(f"[{source}] disabled: {e}")
             disabled.add(source)
